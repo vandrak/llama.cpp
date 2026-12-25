@@ -22,4 +22,4 @@ jobs:
       - name: Build test-backend-ops
         run: cmake --build build-q3k --target test-backend-ops -j$(nproc)
       - name: Run MUL_MAT q3_K correctness test
-        run: ./build-q3k/bin/test-backend-ops -o MUL_MAT -p "type_a=q3_K"
+        run: ./build-q3k/bin/test-backend-ops -b CPU -o MUL_MAT -p "type_a=q3_K"
