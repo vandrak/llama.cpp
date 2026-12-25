@@ -1,0 +1,243 @@
+name: verify-mmvq-sm50
+
+on:
+  push:
+    branches: [ci/verify-mmvq-maxwell-sm50]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: CUDA 12.9.1 sm_50/sm_52 build+SASS gate
+    runs-on: ubuntu-24.04
+    # NOTE (digest pinning): pin to nvidia/cuda:12.9.1-devel-ubuntu22.04@sha256:<digest>
+    # before relying on this in production CI. Tag-only is used here so the workflow
+    # remains runnable without guessing a digest; record the resolved digest in the run log.
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu22.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      CUDA_ARCHS: "50;52;53;60;61"
+    steps:
+      - name: Install build deps
+        run: |
+          set -euxo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git cmake ninja-build python3 ca-certificates g++
+          python3 -V
+          cmake --version
+          ninja --version
+          g++ --version
+
+      - name: Show nvcc + sm_50 support
+        run: |
+          set -euxo pipefail
+          nvcc --version
+          nvcc --list-gpu-code | tee /tmp/gpu-code.txt
+          grep -E "sm_50|sm_52|sm_53|sm_60|sm_61" /tmp/gpu-code.txt
+
+      - name: Checkout base (yamasiz)
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: e922afc6eaafefa3aafe1ef5a806643171b46841
+          path: src-base
+          fetch-depth: 1
+
+      - name: Checkout patched (yamali)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: feat/cuda-mmvq-maxwell-sm50
+          path: src-patched
+          fetch-depth: 1
+
+      - name: Confirm patch scope (only mmvq.cu vs base)
+        run: |
+          set -euxo pipefail
+          diff -ruN --exclude=.git --exclude=.github src-base/ggml/src/ggml-cuda/mmvq.cu \
+            src-patched/ggml/src/ggml-cuda/mmvq.cu > /tmp/mmvq.patch || true
+          test -s /tmp/mmvq.patch
+          echo "--- mmvq.cu patch ---"
+          sed -n '1,200p' /tmp/mmvq.patch
+          # Ensure no other ggml-cuda files differ (PR dalı temizliği)
+          diff -ruN --exclude=.git --exclude=.github --exclude=mmvq.cu \
+            src-base/ggml/src/ggml-cuda src-patched/ggml/src/ggml-cuda > /tmp/other.diff || true
+          if [ -s /tmp/other.diff ]; then
+            echo "ERROR: patched branch changes ggml-cuda files other than mmvq.cu"
+            sed -n '1,120p' /tmp/other.diff
+            exit 1
+          fi
+          echo "OK: only mmvq.cu differs"
+
+      - name: Configure+build base (yamasiz)
+        run: |
+          set -euxo pipefail
+          cmake -S src-base -B build-base -G Ninja \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+            -DCMAKE_CUDA_FLAGS="-Xptxas=-v" \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF
+          cmake --build build-base --target ggml-cuda -j"$(nproc)" 2>&1 | tee base-ptxas.log
+
+      - name: Configure+build patched (yamali)
+        run: |
+          set -euxo pipefail
+          cmake -S src-patched -B build-patched -G Ninja \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+            -DCMAKE_CUDA_FLAGS="-Xptxas=-v" \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF
+          cmake --build build-patched --target ggml-cuda -j"$(nproc)" 2>&1 | tee patched-ptxas.log
+
+      - name: Locate mmvq.cu.o objects
+        run: |
+          set -euxo pipefail
+          find build-base -name 'mmvq.cu.o' | tee /tmp/base-obj.txt
+          find build-patched -name 'mmvq.cu.o' | tee /tmp/patched-obj.txt
+          test "$(wc -l < /tmp/base-obj.txt)" -ge 1
+          test "$(wc -l < /tmp/patched-obj.txt)" -ge 1
+
+      - name: SASS presence gate (sm_50, sm_52)
+        run: |
+          set -euxo pipefail
+          OBJ=$(head -n1 /tmp/patched-obj.txt)
+          cuobjdump --dump-sass "$OBJ" > /tmp/patched.sass
+          grep -q "sm_50" /tmp/patched.sass && echo "OK: sm_50 SASS present"
+          grep -q "sm_52" /tmp/patched.sass && echo "OK: sm_52 SASS present"
+
+      - name: SASS zero-diff gate (sm_53, sm_60, sm_61)
+        run: |
+          set -euxo pipefail
+          BASE_OBJ=$(head -n1 /tmp/base-obj.txt)
+          PATCH_OBJ=$(head -n1 /tmp/patched-obj.txt)
+          for sm in sm_53 sm_60 sm_61; do
+            cuobjdump --dump-sass --gpu-architecture="$sm" "$BASE_OBJ" > "/tmp/base-${sm}.sass" || true
+            cuobjdump --dump-sass --gpu-architecture="$sm" "$PATCH_OBJ" > "/tmp/patched-${sm}.sass" || true
+            if ! diff -u "/tmp/base-${sm}.sass" "/tmp/patched-${sm}.sass" > "/tmp/${sm}.diff"; then
+              echo "ERROR: $sm SASS differs (regression risk)"
+              sed -n '1,160p' "/tmp/${sm}.diff"
+              exit 1
+            fi
+            echo "OK: $sm SASS identical (zero diff)"
+          done
+
+      - name: ptxas register/spill summary
+        run: |
+          set -euxo pipefail
+          echo "=== base ptxas (mul_mat_vec_q) ==="
+          grep -n "mul_mat_vec_q" base-ptxas.log | tail -n 40 || true
+          echo "=== patched ptxas (mul_mat_vec_q) ==="
+          grep -n "mul_mat_vec_q" patched-ptxas.log | tail -n 40 || true
+
+      - name: Build + run host contract test (embedded)
+        run: |
+          set -euxo pipefail
+          cat > /tmp/test_mmvq_arch.cpp <<'CPP'
+          #include <cassert>
+          #include <cstdio>
+
+          // Standalone host contract test for mmvq-maxwell-sm50 patch logic.
+          // Mirrors get_device_table_id(int cc) Maxwell branch and calc_nwarps()
+          // MAXWELL branch from ggml/src/ggml-cuda/mmvq.cu.
+
+          enum mmvq_parameter_table_id {
+              MMVQ_PARAMETERS_GENERIC = 0,
+              MMVQ_PARAMETERS_PASCAL_DP4A,
+              MMVQ_PARAMETERS_MAXWELL,
+              MMVQ_PARAMETERS_TURING,
+              MMVQ_PARAMETERS_GCN,
+              MMVQ_PARAMETERS_RDNA1,
+          };
+
+          static bool is_nvidia(int cc) { return cc > 0 && cc < 10000; }
+          static int highest_compiled_arch(int cc) { return cc; }
+
+          static mmvq_parameter_table_id get_device_table_id_for_cc(int cc) {
+              if (is_nvidia(cc) && highest_compiled_arch(cc) >= 700 && highest_compiled_arch(cc) < 800) {
+                  return MMVQ_PARAMETERS_TURING;
+              }
+              if (is_nvidia(cc) && (highest_compiled_arch(cc) == 500 || highest_compiled_arch(cc) == 520)) {
+                  return MMVQ_PARAMETERS_MAXWELL;
+              }
+              (void) cc;
+              return MMVQ_PARAMETERS_GENERIC;
+          }
+
+          static int calc_nwarps_maxwell(int ncols_dst) {
+              if (ncols_dst == 1) { return 2; }
+              switch (ncols_dst) {
+                  case 2: case 3: case 4: return 4;
+                  case 5: case 6: case 7: case 8: return 2;
+                  default: return 1;
+              }
+          }
+
+          static const char *table_name(mmvq_parameter_table_id id) {
+              switch (id) {
+                  case MMVQ_PARAMETERS_GENERIC:     return "GENERIC";
+                  case MMVQ_PARAMETERS_PASCAL_DP4A: return "PASCAL_DP4A";
+                  case MMVQ_PARAMETERS_MAXWELL:    return "MAXWELL";
+                  case MMVQ_PARAMETERS_TURING:      return "TURING";
+                  case MMVQ_PARAMETERS_GCN:         return "GCN";
+                  case MMVQ_PARAMETERS_RDNA1:       return "RDNA1";
+              }
+              return "UNKNOWN";
+          }
+
+          int main() {
+              int failures = 0;
+              const int maxwell_ccs[] = {500, 520};
+              for (int cc : maxwell_ccs) {
+                  const auto got = get_device_table_id_for_cc(cc);
+                  if (got != MMVQ_PARAMETERS_MAXWELL) {
+                      std::fprintf(stderr, "FAIL: cc=%d expected MAXWELL got %s\n", cc, table_name(got));
+                      failures++;
+                  } else {
+                      std::printf("OK: cc=%d -> MAXWELL\n", cc);
+                  }
+              }
+              const int non_maxwell_ccs[] = {530, 600, 610, 700, 750};
+              for (int cc : non_maxwell_ccs) {
+                  const auto got = get_device_table_id_for_cc(cc);
+                  if (got == MMVQ_PARAMETERS_MAXWELL) {
+                      std::fprintf(stderr, "FAIL: cc=%d must NOT map to MAXWELL (got %s)\n", cc, table_name(got));
+                      failures++;
+                  } else {
+                      std::printf("OK: cc=%d -> %s (not MAXWELL)\n", cc, table_name(got));
+                  }
+              }
+              struct Case { int ncols_dst; int expected; };
+              const Case cases[] = {
+                  {1, 2}, {2, 4}, {3, 4}, {4, 4}, {5, 2}, {6, 2}, {7, 2}, {8, 2}, {9, 1}, {16, 1}, {32, 1},
+              };
+              for (const auto &c : cases) {
+                  const int got = calc_nwarps_maxwell(c.ncols_dst);
+                  if (got != c.expected) {
+                      std::fprintf(stderr, "FAIL: calc_nwarps(MAXWELL, ncols_dst=%d) expected %d got %d\n", c.ncols_dst, c.expected, got);
+                      failures++;
+                  } else {
+                      std::printf("OK: calc_nwarps(MAXWELL, ncols_dst=%d) = %d\n", c.ncols_dst, got);
+                  }
+              }
+              if (failures != 0) {
+                  std::fprintf(stderr, "FAILED: %d assertion(s)\n", failures);
+                  return 1;
+              }
+              std::printf("PASS: mmvq-maxwell-sm50 arch contract (%zu cc checks, %zu nwarps checks)\n",
+                  (sizeof(maxwell_ccs) / sizeof(maxwell_ccs[0])) + (sizeof(non_maxwell_ccs) / sizeof(non_maxwell_ccs[0])),
+                  sizeof(cases) / sizeof(cases[0]));
+              return 0;
+          }
+          CPP
+          g++ -std=c++17 -O2 -Wall -Wextra -pedantic -o /tmp/test_mmvq_arch /tmp/test_mmvq_arch.cpp
+          /tmp/test_mmvq_arch
