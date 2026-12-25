@@ -1,0 +1,25 @@
+name: verify-q3k-repack-avx2
+
+on:
+  push:
+    branches: [ci/verify-q3k-repack-avx2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-q3k-avx2:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AVX2 build (-Werror=unused-*)
+        run: |
+          cmake -B build-q3k -G Ninja \
+            -DGGML_AVX2=ON -DGGML_AVX512=OFF -DGGML_AVX_VNNI=OFF -DGGML_NATIVE=OFF \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror=unused-function -Werror=unused-variable" \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF
+      - name: Build test-backend-ops
+        run: cmake --build build-q3k --target test-backend-ops -j$(nproc)
+      - name: Run MUL_MAT q3_K correctness test
+        run: ./build-q3k/bin/test-backend-ops -o MUL_MAT -p "type_a=q3_K"
